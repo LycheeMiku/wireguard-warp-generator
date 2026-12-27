@@ -38,10 +38,11 @@ func registerQRViewClass(hInst uintptr) error {
 	return nil
 }
 
-// SetQRMatrix updates the QR matrix drawn by the WarpQRView control and requests a repaint.
+// SetQRMatrix updates the QR matrix drawn by the WarpQRView control and repaints synchronously.
 func SetQRMatrix(hwnd uintptr, matrix [][]bool) {
 	qrMatrices[hwnd] = matrix
 	procInvalidateRect.Call(hwnd, 0, 1)
+	procUpdateWindow.Call(hwnd)
 }
 
 func qrViewWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {

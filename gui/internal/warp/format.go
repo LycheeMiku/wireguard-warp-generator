@@ -297,19 +297,9 @@ func formatMasqueUsque(cfg *GeneratedConfig) string {
 }
 
 // QRPayload returns the string encoded into the QR code.
-// For WireGuard, it matches the selected format (raw .conf for official app or wg:// for Shadowrocket).
-// For MASQUE, it always returns the scannable masque:// URI regardless of the displayed text format.
+// It always matches the currently selected configuration format.
 func QRPayload(cfg *GeneratedConfig, mode FormatMode) string {
-	if cfg == nil {
-		return ""
-	}
-	if cfg.Protocol == ProtocolMasque {
-		return formatMasqueShadowrocket(cfg)
-	}
-	if mode == FormatWGShadowrocket {
-		return formatWGShadowrocket(cfg)
-	}
-	return formatWGConf(cfg)
+	return FormatConfig(cfg, mode)
 }
 
 // ExportFilename returns the suggested filename and default extension for Save dialogs.

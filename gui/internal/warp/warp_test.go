@@ -220,10 +220,32 @@ func TestFormattersAndCustomOptions(t *testing.T) {
 		t.Fatalf("unexpected usque JSON: %v", parsed)
 	}
 
-	for _, mode := range FormatsFor(ProtocolMasque) {
-		if got := QRPayload(mCfg, mode); got != mURI {
-			t.Errorf("QRPayload(MASQUE, %v) = %q, want %q", mode, got, mURI)
+	// Verify QRPayload matches the selected format for both WireGuard and MASQUE,
+	// and produces distinct payloads when switching formats.
+	wgSeen := make(map[string]FormatMode)
+	for _, mode := range FormatsFor(ProtocolWireGuard) {
+		want := FormatConfig(wgCfg, mode)
+		got := QRPayload(wgCfg, mode)
+		if got != want {
+			t.Errorf("QRPayload(WG, %v) = %q, want %q", mode, got, want)
 		}
+		if prev, dup := wgSeen[got]; dup {
+			t.Errorf("QRPayload(WG, %v) duplicates format %v", mode, prev)
+		}
+		wgSeen[got] = mode
+	}
+
+	mSeen := make(map[string]FormatMode)
+	for _, mode := range FormatsFor(ProtocolMasque) {
+		want := FormatConfig(mCfg, mode)
+		got := QRPayload(mCfg, mode)
+		if got != want {
+			t.Errorf("QRPayload(MASQUE, %v) = %q, want %q", mode, got, want)
+		}
+		if prev, dup := mSeen[got]; dup {
+			t.Errorf("QRPayload(MASQUE, %v) duplicates format %v", mode, prev)
+		}
+		mSeen[got] = mode
 	}
 
 	if f, ext := ExportFilename(wgCfg, FormatWGConf); f != "WARP-WG-2027-03-26-01.conf" || ext != "conf" {
