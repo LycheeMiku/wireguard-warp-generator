@@ -49,7 +49,15 @@ const (
 	idEditLocale   = 211
 	idLblProxy     = 212
 	idEditProxy    = 213
-	idBtnReset     = 214
+	idBtnReset      = 214
+	idLblMasqueEP   = 300
+	idComboMasqueEP = 301
+	idLblMasqueHost = 302
+	idEditMasqueHost = 303
+	idLblMasquePort = 304
+	idComboMasquePort = 305
+	idLblMasqueNet  = 306
+	idComboMasqueNet = 307
 )
 
 type genResult struct {
@@ -76,6 +84,16 @@ type App struct {
 	hBtnGen     uintptr
 	hBtnAdv     uintptr
 	hBtnLang    uintptr
+
+	// Dynamic MASQUE options row (shown only when MASQUE is selected).
+	hLblMasqueEP     uintptr
+	hComboMasqueEP   uintptr
+	hLblMasqueHost   uintptr
+	hEditMasqueHost  uintptr
+	hLblMasquePort   uintptr
+	hComboMasquePort uintptr
+	hLblMasqueNet    uintptr
+	hComboMasqueNet  uintptr
 
 	// Collapsible advanced panel controls.
 	hLblDNS       uintptr
@@ -112,6 +130,8 @@ type App struct {
 	currentFormat  warp.FormatMode
 	comboProto     warp.Protocol
 	hasComboProto  bool
+	masqueEPItems  []string
+	masqueShowHost bool
 	nextSeq        int
 	advOpen        bool
 	generating     bool
@@ -273,6 +293,21 @@ func (a *App) onCreate(hwnd uintptr) {
 	a.hBtnAdv = a.createCtrl(0, "BUTTON", s.AdvClosed, BS_PUSHBUTTON|WS_TABSTOP, idBtnAdv, a.uiFont)
 	a.hBtnLang = a.createCtrl(0, "BUTTON", s.LangToggle, BS_PUSHBUTTON|WS_TABSTOP, idBtnLang, a.uiFont)
 
+	// Dynamic MASQUE options row (hidden while WireGuard is selected).
+	a.hLblMasqueEP = a.createCtrl(0, "STATIC", s.MasqueEndpoint, SS_LEFT|SS_CENTERIMAGE, idLblMasqueEP, a.uiFont)
+	a.hComboMasqueEP = a.createCtrl(0, "COMBOBOX", "", CBS_DROPDOWN|CBS_AUTOHSCROLL|WS_VSCROLL|WS_TABSTOP, idComboMasqueEP, a.uiFont)
+	a.hLblMasqueHost = a.createCtrl(0, "STATIC", s.MasqueHost, SS_LEFT|SS_CENTERIMAGE, idLblMasqueHost, a.uiFont)
+	a.hEditMasqueHost = a.createCtrl(WS_EX_CLIENTEDGE, "EDIT", "2", ES_AUTOHSCROLL|WS_TABSTOP, idEditMasqueHost, a.uiFont)
+	a.hLblMasquePort = a.createCtrl(0, "STATIC", s.MasquePort, SS_LEFT|SS_CENTERIMAGE, idLblMasquePort, a.uiFont)
+	a.hComboMasquePort = a.createCtrl(0, "COMBOBOX", "", CBS_DROPDOWN|CBS_AUTOHSCROLL|WS_VSCROLL|WS_TABSTOP, idComboMasquePort, a.uiFont)
+	a.hLblMasqueNet = a.createCtrl(0, "STATIC", s.MasqueNet, SS_LEFT|SS_CENTERIMAGE, idLblMasqueNet, a.uiFont)
+	a.hComboMasqueNet = a.createCtrl(0, "COMBOBOX", "", CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP, idComboMasqueNet, a.uiFont)
+
+	a.populateMasqueNetCombo(0)
+	a.populateMasquePortCombo()
+	a.populateMasqueEndpointCombo(false, false)
+	a.updateMasqueControlsVisibility(false)
+
 	// Collapsible advanced options (hidden by default for minimalist layout).
 	a.hLblDNS = a.createCtrl(0, "STATIC", s.OptDNS, SS_LEFT|SS_CENTERIMAGE, idLblDNS, a.uiFont)
 	a.hEditDNS = a.createCtrl(WS_EX_CLIENTEDGE, "EDIT", def.DNS, ES_AUTOHSCROLL|WS_TABSTOP, idEditDNS, a.uiFont)
@@ -330,7 +365,135 @@ func (a *App) onCreate(hwnd uintptr) {
 	a.layout()
 }
 
-func (a *App) readOptions() warp.Options {
+func (a *App) populateMasqueNetCombo(selIdx int) {
+	s := i18n.Get(a.lang)
+	procSendMessageW.Call(a.hComboMasqueNet, CB_RESETCONTENT, 0, 0)
+	procSendMessageW.Call(a.hComboMasqueNet, CB_ADDSTRING, 0, uintptr(unsafe.Pointer(utf16Ptr(s.MasqueNetH3))))
+	procSendMessageW.Call(a.hComboMasqueNet, CB_ADDSTRING, 0, uintptr(unsafe.Pointer(utf16Ptr(s.MasqueNetH2))))
+	if selIdx != 1 {
+		selIdx = 0
+	}
+	procSendMessageW.Call(a.hComboMasqueNet, CB_SETCURSEL, uintptr(selIdx), 0)
+}
+
+func (a *App) populateMasquePortCombo() {
+	procSendMessageW.Call(a.hComboMasquePort, CB_RESETCONTENT, 0, 0)
+	for _, p := range warp.MasquePorts {
+		procSendMessageW.Call(a.hComboMasquePort, CB_ADDSTRING, 0, uintptr(unsafe.Pointer(utf16Ptr(strconv.Itoa(p)))))
+	}
+	procSendMessageW.Call(a.hComboMasquePort, CB_SETCURSEL, 0, 0)
+}
+
+func (a *App) selectedMasqueNetwork() string {
+	cur, _, _ := procSendMessageW.Call(a.hComboMasqueNet, CB_GETCURSEL, 0, 0)
+	if int32(cur) == 1 {
+		return warp.MasqueNetworkH2
+	}
+	return warp.MasqueNetworkH3
+}
+
+func (a *App) populateMasqueEndpointCombo(isH2 bool, preserve bool) {
+	var (
+		prevSel    int = -1
+		prevText   string
+		wasAuto    bool
+		customText string
+	)
+	if preserve && len(a.masqueEPItems) > 0 {
+		cur, _, _ := procSendMessageW.Call(a.hComboMasqueEP, CB_GETCURSEL, 0, 0)
+		prevSel = int(int32(cur))
+		if prevSel == 0 {
+			wasAuto = true
+		} else if prevSel > 0 && prevSel < len(a.masqueEPItems) {
+			prevText = a.masqueEPItems[prevSel]
+		} else {
+			customText = getWindowText(a.hComboMasqueEP)
+		}
+	}
+
+	s := i18n.Get(a.lang)
+	items := make([]string, 0, 1+len(warp.MasqueFixedPresets)+len(warp.MasqueSubnetPresets))
+	if isH2 {
+		items = append(items, s.MasqueAutoH2)
+		for _, p := range warp.MasqueSubnetPresets {
+			items = append(items, p.Label)
+		}
+		for _, p := range warp.MasqueFixedPresets {
+			items = append(items, p.Label)
+		}
+	} else {
+		items = append(items, s.MasqueAutoH3)
+		for _, p := range warp.MasqueFixedPresets {
+			items = append(items, p.Label)
+		}
+	}
+	a.masqueEPItems = items
+
+	procSendMessageW.Call(a.hComboMasqueEP, CB_RESETCONTENT, 0, 0)
+	for _, label := range items {
+		procSendMessageW.Call(a.hComboMasqueEP, CB_ADDSTRING, 0, uintptr(unsafe.Pointer(utf16Ptr(label))))
+	}
+
+	if !preserve || wasAuto || (prevText == "" && customText == "") {
+		procSendMessageW.Call(a.hComboMasqueEP, CB_SETCURSEL, 0, 0)
+		return
+	}
+	if prevText != "" {
+		for i, label := range items {
+			if label == prevText {
+				procSendMessageW.Call(a.hComboMasqueEP, CB_SETCURSEL, uintptr(i), 0)
+				return
+			}
+		}
+		procSendMessageW.Call(a.hComboMasqueEP, CB_SETCURSEL, 0, 0)
+		return
+	}
+	procSetWindowTextW.Call(a.hComboMasqueEP, uintptr(unsafe.Pointer(utf16Ptr(customText))))
+}
+
+func (a *App) currentMasqueEndpointText(fromSelChange bool) string {
+	if fromSelChange {
+		cur, _, _ := procSendMessageW.Call(a.hComboMasqueEP, CB_GETCURSEL, 0, 0)
+		idx := int(int32(cur))
+		if idx >= 0 && idx < len(a.masqueEPItems) {
+			return a.masqueEPItems[idx]
+		}
+	}
+	return getWindowText(a.hComboMasqueEP)
+}
+
+func (a *App) isMasqueSubnetSelected(fromSelChange bool) bool {
+	if a.selectedMasqueNetwork() != warp.MasqueNetworkH2 {
+		return false
+	}
+	_, ok := warp.IsMasqueSubnetChoice(a.currentMasqueEndpointText(fromSelChange))
+	return ok
+}
+
+func (a *App) updateMasqueControlsVisibility(fromSelChange bool) {
+	isMasque := a.selectedProtocol() == warp.ProtocolMasque
+	cmd := uintptr(SW_HIDE)
+	if isMasque {
+		cmd = uintptr(SW_SHOW)
+	}
+	for _, h := range []uintptr{
+		a.hLblMasqueEP, a.hComboMasqueEP,
+		a.hLblMasquePort, a.hComboMasquePort,
+		a.hLblMasqueNet, a.hComboMasqueNet,
+	} {
+		procShowWindow.Call(h, cmd)
+	}
+
+	a.masqueShowHost = isMasque && a.isMasqueSubnetSelected(fromSelChange)
+	hostCmd := uintptr(SW_HIDE)
+	if a.masqueShowHost {
+		hostCmd = uintptr(SW_SHOW)
+	}
+	procShowWindow.Call(a.hLblMasqueHost, hostCmd)
+	procShowWindow.Call(a.hEditMasqueHost, hostCmd)
+}
+
+func (a *App) readOptions(proto warp.Protocol) (warp.Options, error) {
 	mtu, err := strconv.Atoi(strings.TrimSpace(getWindowText(a.hEditMTU)))
 	if err != nil {
 		mtu = warp.DefaultMTU
@@ -339,15 +502,39 @@ func (a *App) readOptions() warp.Options {
 	if err != nil {
 		ka = 0
 	}
-	return warp.Options{
-		DNS:        getWindowText(a.hEditDNS),
-		MTU:        mtu,
-		AllowedIPs: getWindowText(a.hEditAllowed),
-		Keepalive:  ka,
-		DeviceType: getWindowText(a.hEditDevType),
-		Locale:     getWindowText(a.hEditLocale),
-		Proxy:      getWindowText(a.hEditProxy),
-	}.Normalize()
+	opts := warp.Options{
+		DNS:           getWindowText(a.hEditDNS),
+		MTU:           mtu,
+		AllowedIPs:    getWindowText(a.hEditAllowed),
+		Keepalive:     ka,
+		DeviceType:    getWindowText(a.hEditDevType),
+		Locale:        getWindowText(a.hEditLocale),
+		Proxy:         getWindowText(a.hEditProxy),
+		MasquePort:    warp.DefaultMasquePort,
+		MasqueNetwork: warp.MasqueNetworkH3,
+	}
+	if proto == warp.ProtocolMasque {
+		netMode := a.selectedMasqueNetwork()
+		epText := a.currentMasqueEndpointText(false)
+		hostSuffix := ""
+		if netMode == warp.MasqueNetworkH2 {
+			hostSuffix = getWindowText(a.hEditMasqueHost)
+		} else if _, isSub := warp.IsMasqueSubnetChoice(epText); isSub {
+			return opts, errors.New("subnet endpoint requires H2 mode")
+		}
+		ep, err := warp.ParseMasqueEndpointInput(epText, hostSuffix)
+		if err != nil {
+			return opts, err
+		}
+		port, err := warp.ParseMasquePort(getWindowText(a.hComboMasquePort))
+		if err != nil {
+			return opts, err
+		}
+		opts.MasqueEndpoint = ep
+		opts.MasquePort = port
+		opts.MasqueNetwork = netMode
+	}
+	return opts.Normalize(), nil
 }
 
 func (a *App) resetOptions() {
@@ -359,6 +546,31 @@ func (a *App) resetOptions() {
 	procSetWindowTextW.Call(a.hEditDevType, uintptr(unsafe.Pointer(utf16Ptr(""))))
 	procSetWindowTextW.Call(a.hEditLocale, uintptr(unsafe.Pointer(utf16Ptr(""))))
 	procSetWindowTextW.Call(a.hEditProxy, uintptr(unsafe.Pointer(utf16Ptr(""))))
+}
+
+func (a *App) onProtocolChange() {
+	proto := a.selectedProtocol()
+	a.updateMasqueControlsVisibility(false)
+	a.populateFormatCombo(proto, false)
+
+	// If the currently displayed history entry belongs to the other protocol,
+	// clear selection/preview so it is never shown alongside mismatched formats.
+	if a.selectedIdx >= 0 && a.selectedIdx < len(a.history) && a.history[a.selectedIdx].Protocol != proto {
+		prev := a.selectedIdx
+		a.suppressSelect = true
+		state := LVITEMW{
+			State:     0,
+			StateMask: LVIS_SELECTED | LVIS_FOCUSED,
+		}
+		procSendMessageW.Call(a.hListHist, LVM_SETITEMSTATE, uintptr(prev), uintptr(unsafe.Pointer(&state)))
+		a.suppressSelect = false
+		a.selectedIdx = -1
+		procSetWindowTextW.Call(a.hEditCfg, uintptr(unsafe.Pointer(utf16Ptr(""))))
+		SetQRMatrix(a.hQRView, nil)
+		procEnableWindow.Call(a.hBtnCopy, 0)
+		procEnableWindow.Call(a.hBtnExport, 0)
+	}
+	a.layout()
 }
 
 func (a *App) onToggleAdv() {
@@ -505,9 +717,61 @@ func (a *App) layout() {
 	langW := 60
 	procMoveWindow.Call(a.hBtnLang, uintptr(cw-pad-langW), uintptr(topY), uintptr(langW), uintptr(rowH), 1)
 
-	bodyY := topY + rowH + pad
+	nextY := topY + rowH + gap
+	if a.selectedProtocol() == warp.ProtocolMasque {
+		mY := nextY
+		fullW := cw - pad*2
+		epLblW := 42
+		portLblW := 38
+		portComboW := 66
+		netLblW := 38
+		netComboW := 118
+		hostLblW := 36
+		hostEditW := 56
+
+		showHost := a.masqueShowHost
+		reservedRight := gap + portLblW + portComboW + gap + netLblW + netComboW
+		if showHost {
+			reservedRight += 6 + hostLblW + hostEditW
+		}
+		epComboW := fullW - epLblW - reservedRight
+		if epComboW < 150 {
+			epComboW = 150
+		}
+		if epComboW > 260 {
+			epComboW = 260
+		}
+
+		mx := pad
+		procMoveWindow.Call(a.hLblMasqueEP, uintptr(mx), uintptr(mY), uintptr(epLblW), uintptr(rowH), 1)
+		mx += epLblW
+		procMoveWindow.Call(a.hComboMasqueEP, uintptr(mx), uintptr(mY), uintptr(epComboW), 240, 1)
+		mx += epComboW
+
+		if showHost {
+			mx += 6
+			procMoveWindow.Call(a.hLblMasqueHost, uintptr(mx), uintptr(mY), uintptr(hostLblW), uintptr(rowH), 1)
+			mx += hostLblW
+			procMoveWindow.Call(a.hEditMasqueHost, uintptr(mx), uintptr(mY+1), uintptr(hostEditW), 22, 1)
+			mx += hostEditW
+		}
+
+		mx += gap
+		procMoveWindow.Call(a.hLblMasquePort, uintptr(mx), uintptr(mY), uintptr(portLblW), uintptr(rowH), 1)
+		mx += portLblW
+		procMoveWindow.Call(a.hComboMasquePort, uintptr(mx), uintptr(mY), uintptr(portComboW), 180, 1)
+		mx += portComboW + gap
+
+		procMoveWindow.Call(a.hLblMasqueNet, uintptr(mx), uintptr(mY), uintptr(netLblW), uintptr(rowH), 1)
+		mx += netLblW
+		procMoveWindow.Call(a.hComboMasqueNet, uintptr(mx), uintptr(mY), uintptr(netComboW), 120, 1)
+
+		nextY = mY + rowH + gap
+	}
+
+	bodyY := nextY + 2
 	if a.advOpen {
-		advY := topY + rowH + gap
+		advY := nextY
 		advRowH := 22
 		advVGap := 4
 		fullW := cw - pad*2
@@ -686,10 +950,18 @@ func (a *App) onGenerate() {
 		return
 	}
 
-	a.generating = true
 	proto := a.selectedProtocol()
+	opts, optErr := a.readOptions(proto)
+	if optErr != nil {
+		a.lastStatusKey = "error"
+		a.lastStatusErr = optErr.Error()
+		a.updateStatusBar()
+		procMessageBeep.Call(MB_ICONHAND)
+		return
+	}
+
+	a.generating = true
 	seq := a.nextSeq
-	opts := a.readOptions()
 	s := i18n.Get(a.lang)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -919,6 +1191,18 @@ func (a *App) onToggleLang() {
 	procSetWindowTextW.Call(a.hBtnAdv, uintptr(unsafe.Pointer(utf16Ptr(advTxt))))
 	procSetWindowTextW.Call(a.hBtnLang, uintptr(unsafe.Pointer(utf16Ptr(s.LangToggle))))
 
+	procSetWindowTextW.Call(a.hLblMasqueEP, uintptr(unsafe.Pointer(utf16Ptr(s.MasqueEndpoint))))
+	procSetWindowTextW.Call(a.hLblMasqueHost, uintptr(unsafe.Pointer(utf16Ptr(s.MasqueHost))))
+	procSetWindowTextW.Call(a.hLblMasquePort, uintptr(unsafe.Pointer(utf16Ptr(s.MasquePort))))
+	procSetWindowTextW.Call(a.hLblMasqueNet, uintptr(unsafe.Pointer(utf16Ptr(s.MasqueNet))))
+	netCur, _, _ := procSendMessageW.Call(a.hComboMasqueNet, CB_GETCURSEL, 0, 0)
+	netIdx := int(int32(netCur))
+	if netIdx < 0 {
+		netIdx = 0
+	}
+	a.populateMasqueNetCombo(netIdx)
+	a.populateMasqueEndpointCombo(netIdx == 1, true)
+
 	procSetWindowTextW.Call(a.hLblDNS, uintptr(unsafe.Pointer(utf16Ptr(s.OptDNS))))
 	procSetWindowTextW.Call(a.hLblMTU, uintptr(unsafe.Pointer(utf16Ptr(s.OptMTU))))
 	procSetWindowTextW.Call(a.hLblAllowed, uintptr(unsafe.Pointer(utf16Ptr(s.OptAllowedIPs))))
@@ -1000,6 +1284,22 @@ func mainWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		switch {
 		case id == idBtnGen && code == BN_CLICKED:
 			a.onGenerate()
+			return 0
+		case (id == idRadioWG || id == idRadioMasq) && code == BN_CLICKED:
+			a.onProtocolChange()
+			return 0
+		case id == idComboMasqueNet && code == CBN_SELCHANGE:
+			a.populateMasqueEndpointCombo(a.selectedMasqueNetwork() == warp.MasqueNetworkH2, true)
+			a.updateMasqueControlsVisibility(true)
+			a.layout()
+			return 0
+		case id == idComboMasqueEP && code == CBN_SELCHANGE:
+			a.updateMasqueControlsVisibility(true)
+			a.layout()
+			return 0
+		case id == idComboMasqueEP && code == CBN_EDITCHANGE:
+			a.updateMasqueControlsVisibility(false)
+			a.layout()
 			return 0
 		case id == idBtnAdv && code == BN_CLICKED:
 			a.onToggleAdv()

@@ -35,6 +35,14 @@ type Strings struct {
 	OptLocale             string
 	OptProxy              string
 	Reset                 string
+	MasqueEndpoint        string
+	MasqueHost            string
+	MasquePort            string
+	MasqueNet             string
+	MasqueAutoH3          string
+	MasqueAutoH2          string
+	MasqueNetH3           string
+	MasqueNetH2           string
 	LangToggle            string
 	History               string
 	ColIndex              string
@@ -83,6 +91,14 @@ var zhStrings = Strings{
 	OptLocale:             "区域:",
 	OptProxy:              "代理:",
 	Reset:                 "重置",
+	MasqueEndpoint:        "节点:",
+	MasqueHost:            "末位:",
+	MasquePort:            "端口:",
+	MasqueNet:             "传输:",
+	MasqueAutoH3:          "自动 (API 默认)",
+	MasqueAutoH2:          "自动 (162.159.198.2)",
+	MasqueNetH3:           "H3 (QUIC)",
+	MasqueNetH2:           "H2 (TCP 回退)",
 	LangToggle:            "EN",
 	History:               "历史记录",
 	ColIndex:              "#",
@@ -131,6 +147,14 @@ var enStrings = Strings{
 	OptLocale:             "Locale:",
 	OptProxy:              "Proxy:",
 	Reset:                 "Reset",
+	MasqueEndpoint:        "Endpoint:",
+	MasqueHost:            "Host:",
+	MasquePort:            "Port:",
+	MasqueNet:             "Proto:",
+	MasqueAutoH3:          "Auto (API Default)",
+	MasqueAutoH2:          "Auto (162.159.198.2)",
+	MasqueNetH3:           "H3 (QUIC)",
+	MasqueNetH2:           "H2 (TCP Fallback)",
 	LangToggle:            "中文",
 	History:               "History",
 	ColIndex:              "#",

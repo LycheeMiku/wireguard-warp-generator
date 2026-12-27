@@ -23,40 +23,186 @@ const DefaultBaseURL = "https://api.cloudflareclient.com"
 
 // Default user-configurable advanced options matching the web generator.
 const (
-	DefaultDNS        = "1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001"
-	DefaultMTU        = 1280
-	DefaultAllowedIPs = "0.0.0.0/0, ::/0"
+	DefaultDNS         = "1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001"
+	DefaultMTU         = 1280
+	DefaultAllowedIPs  = "0.0.0.0/0, ::/0"
+	DefaultMasquePort  = 443
+	DefaultMasqueH2V4  = "162.159.198.2"
+	MasqueNetworkH3    = "h3"
+	MasqueNetworkH2    = "h2"
 )
 
+// MasquePorts lists verified Cloudflare MASQUE ports.
+var MasquePorts = []int{443, 500, 1701, 4500, 4443, 8443, 8095}
+
+// MasqueEndpointPreset describes a fixed WARP/WARP+ address or customizable CIDR subnet.
+type MasqueEndpointPreset struct {
+	Label      string
+	Address    string
+	IsSubnet   bool
+	SubnetCIDR string
+}
+
+// MasqueFixedPresets lists the common WARP / WARP+ IPv4 and IPv6 MASQUE endpoints.
+var MasqueFixedPresets = []MasqueEndpointPreset{
+	{Label: "162.159.198.1 (WARP)", Address: "162.159.198.1"},
+	{Label: "162.159.198.2 (WARP)", Address: "162.159.198.2"},
+	{Label: "2606:4700:103::1 (WARP)", Address: "2606:4700:103::1"},
+	{Label: "2606:4700:103::2 (WARP)", Address: "2606:4700:103::2"},
+	{Label: "162.159.199.1 (WARP+)", Address: "162.159.199.1"},
+	{Label: "162.159.199.2 (WARP+)", Address: "162.159.199.2"},
+	{Label: "2606:4700:104::1 (WARP+)", Address: "2606:4700:104::1"},
+	{Label: "2606:4700:104::2 (WARP+)", Address: "2606:4700:104::2"},
+}
+
+// MasqueSubnetPresets lists the WARP / WARP+ CIDR ranges supporting customizable host suffix.
+var MasqueSubnetPresets = []MasqueEndpointPreset{
+	{Label: "162.159.198.0/24 (WARP)", IsSubnet: true, SubnetCIDR: "162.159.198.0/24"},
+	{Label: "162.159.199.0/24 (WARP+)", IsSubnet: true, SubnetCIDR: "162.159.199.0/24"},
+	{Label: "2606:4700:103::/64 (WARP)", IsSubnet: true, SubnetCIDR: "2606:4700:103::/64"},
+	{Label: "2606:4700:104::/48 (WARP+)", IsSubnet: true, SubnetCIDR: "2606:4700:104::/48"},
+}
+
+// IsMasqueSubnetChoice checks whether text starts with one of the supported MASQUE CIDR ranges.
+func IsMasqueSubnetChoice(text string) (cidr string, ok bool) {
+	s := strings.TrimSpace(text)
+	for _, p := range MasqueSubnetPresets {
+		if strings.HasPrefix(s, p.SubnetCIDR) {
+			return p.SubnetCIDR, true
+		}
+	}
+	// Also accept /48 notation for 2606:4700:103::
+	if strings.HasPrefix(s, "2606:4700:103::/48") {
+		return "2606:4700:103::/48", true
+	}
+	return "", false
+}
+
+// ResolveMasqueSubnet combines a supported WARP/WARP+ CIDR prefix with a user-supplied host suffix.
+// For IPv4 /24 ranges, hostSuffix must be 1..254 (excluding .0 and .255).
+// For IPv6 /64 or /48 ranges, hostSuffix must resolve inside the parent /48 and not equal the base address.
+func ResolveMasqueSubnet(cidr, hostSuffix string) (string, error) {
+	suffix := strings.TrimSpace(hostSuffix)
+	if suffix == "" {
+		suffix = "2"
+	}
+
+	switch cidr {
+	case "162.159.198.0/24", "162.159.199.0/24":
+		prefix := strings.TrimSuffix(cidr, "0/24")
+		s := strings.TrimPrefix(suffix, ".")
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 || n > 254 {
+			return "", fmt.Errorf("invalid IPv4 host %q for %s (1-254)", hostSuffix, cidr)
+		}
+		return fmt.Sprintf("%s%d", prefix, n), nil
+
+	case "2606:4700:103::/64", "2606:4700:103::/48", "2606:4700:104::/48":
+		basePrefix := "2606:4700:103"
+		parentCIDR := "2606:4700:103::/48"
+		if strings.HasPrefix(cidr, "2606:4700:104") {
+			basePrefix = "2606:4700:104"
+			parentCIDR = "2606:4700:104::/48"
+		}
+		_, parentNet, _ := net.ParseCIDR(parentCIDR)
+		baseIP := net.ParseIP(basePrefix + "::")
+
+		s := suffix
+		if !strings.Contains(s, "::") {
+			s = strings.TrimLeft(s, ":")
+		} else {
+			s = strings.TrimPrefix(s, "::")
+		}
+		if s == "" {
+			return "", fmt.Errorf("invalid IPv6 suffix %q for %s", hostSuffix, cidr)
+		}
+
+		var candidate string
+		if strings.Contains(s, "::") {
+			candidate = basePrefix + ":" + s
+		} else {
+			candidate = basePrefix + "::" + s
+		}
+		ip := net.ParseIP(candidate)
+		if ip == nil || ip.To4() != nil || !parentNet.Contains(ip) || ip.Equal(baseIP) {
+			return "", fmt.Errorf("invalid IPv6 suffix %q for %s", hostSuffix, cidr)
+		}
+		return ip.String(), nil
+
+	default:
+		return "", fmt.Errorf("unsupported MASQUE subnet %q", cidr)
+	}
+}
+
+// ParseMasqueEndpointInput parses an endpoint dropdown or custom input string.
+// Returns ("", nil) for empty or Auto selections.
+func ParseMasqueEndpointInput(raw, hostSuffix string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "Auto") || strings.HasPrefix(s, "自动") {
+		return "", nil
+	}
+	if cidr, ok := IsMasqueSubnetChoice(s); ok {
+		return ResolveMasqueSubnet(cidr, hostSuffix)
+	}
+	tok := s
+	if fields := strings.Fields(s); len(fields) > 0 {
+		tok = fields[0]
+	}
+	tok = strings.Trim(tok, "[]")
+	ip := net.ParseIP(tok)
+	if ip == nil {
+		return "", fmt.Errorf("invalid MASQUE endpoint %q", raw)
+	}
+	return ip.String(), nil
+}
+
+// ParseMasquePort parses a MASQUE port string, defaulting to 443 when empty.
+func ParseMasquePort(raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DefaultMasquePort, nil
+	}
+	p, err := strconv.Atoi(s)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, fmt.Errorf("invalid port %q (1-65535)", raw)
+	}
+	return p, nil
+}
+
 const (
-	defaultWGEndpoint      = "engage.cloudflareclient.com:2408"
-	defaultWGPort          = 2408
-	defaultMasqueV4        = "162.159.198.1"
-	defaultMasqueV6        = "2606:4700:103::1"
-	defaultMasquePort      = 443
-	defaultMaxRLRetries    = 3
-	maxCooldownDuration    = 120 * time.Second
-	maxResponseBodyBytes   = 1 << 20
+	defaultWGEndpoint    = "engage.cloudflareclient.com:2408"
+	defaultWGPort        = 2408
+	defaultMasqueV4      = "162.159.198.1"
+	defaultMasqueV6      = "2606:4700:103::1"
+	defaultMasquePort    = DefaultMasquePort
+	defaultMaxRLRetries  = 3
+	maxCooldownDuration  = 120 * time.Second
+	maxResponseBodyBytes = 1 << 20
 )
 
 // Options holds optional advanced settings for registration and config generation.
 type Options struct {
-	DNS        string
-	MTU        int
-	AllowedIPs string
-	Keepalive  int
-	DeviceType string // empty = auto-rotate (omitted from /reg unless set)
-	Locale     string // empty = auto-rotate from fingerprint profile
-	Proxy      string // empty = direct or environment proxy
+	DNS            string
+	MTU            int
+	AllowedIPs     string
+	Keepalive      int
+	DeviceType     string // empty = auto-rotate (omitted from /reg unless set)
+	Locale         string // empty = auto-rotate from fingerprint profile
+	Proxy          string // empty = direct or environment proxy
+	MasqueEndpoint string // empty = auto (API default or H2 default)
+	MasquePort     int    // 1..65535, default 443
+	MasqueNetwork  string // "h3" (default) or "h2"
 }
 
 // DefaultOptions returns the default advanced options.
 func DefaultOptions() Options {
 	return Options{
-		DNS:        DefaultDNS,
-		MTU:        DefaultMTU,
-		AllowedIPs: DefaultAllowedIPs,
-		Keepalive:  0,
+		DNS:           DefaultDNS,
+		MTU:           DefaultMTU,
+		AllowedIPs:    DefaultAllowedIPs,
+		Keepalive:     0,
+		MasquePort:    DefaultMasquePort,
+		MasqueNetwork: MasqueNetworkH3,
 	}
 }
 
@@ -79,6 +225,15 @@ func (o Options) Normalize() Options {
 	o.DeviceType = strings.TrimSpace(o.DeviceType)
 	o.Locale = strings.TrimSpace(o.Locale)
 	o.Proxy = strings.TrimSpace(o.Proxy)
+	o.MasqueEndpoint = strings.Trim(strings.TrimSpace(o.MasqueEndpoint), "[]")
+	if o.MasquePort < 1 || o.MasquePort > 65535 {
+		o.MasquePort = DefaultMasquePort
+	}
+	if strings.EqualFold(strings.TrimSpace(o.MasqueNetwork), MasqueNetworkH2) {
+		o.MasqueNetwork = MasqueNetworkH2
+	} else {
+		o.MasqueNetwork = MasqueNetworkH3
+	}
 	return o
 }
 
@@ -129,6 +284,8 @@ type GeneratedConfig struct {
 	EndpointHost     string
 	EndpointV4       string
 	EndpointV6       string
+	EndpointH2V4     string
+	EndpointH2V6     string
 	EndpointPort     int
 	ClientID         string
 	Reserved         []byte
@@ -672,6 +829,31 @@ func (c *Client) generateMasque(ctx context.Context, httpClient *http.Client, fp
 	if epV6 == "" {
 		epV6 = defaultMasqueV6
 	}
+	epH2V4 := DefaultMasqueH2V4
+	epH2V6 := ""
+	port := opts.MasquePort
+	if port < 1 || port > 65535 {
+		port = defaultMasquePort
+	}
+	if opts.MasqueEndpoint != "" {
+		if strings.Contains(opts.MasqueEndpoint, ":") {
+			epV6 = opts.MasqueEndpoint
+			if opts.MasqueNetwork == MasqueNetworkH2 {
+				epH2V6 = opts.MasqueEndpoint
+			}
+		} else {
+			epV4 = opts.MasqueEndpoint
+			if opts.MasqueNetwork == MasqueNetworkH2 {
+				epH2V4 = opts.MasqueEndpoint
+			}
+		}
+	}
+	activeHost := epV4
+	if opts.MasqueEndpoint != "" {
+		activeHost = opts.MasqueEndpoint
+	} else if opts.MasqueNetwork == MasqueNetworkH2 {
+		activeHost = epH2V4
+	}
 
 	expires := ParseExpiryDate(ttl, created)
 	name := BuildConfigName(ProtocolMasque, expires, seq)
@@ -692,10 +874,12 @@ func (c *Client) generateMasque(ctx context.Context, httpClient *http.Client, fp
 		PeerPublicKeyRaw: StripPEMHeaders(peer.PublicKey),
 		IPv4:             ipv4,
 		IPv6:             ipv6,
-		EndpointHost:     fmt.Sprintf("%s:%d", epV4, defaultMasquePort),
+		EndpointHost:     net.JoinHostPort(activeHost, strconv.Itoa(port)),
 		EndpointV4:       epV4,
 		EndpointV6:       epV6,
-		EndpointPort:     defaultMasquePort,
+		EndpointH2V4:     epH2V4,
+		EndpointH2V6:     epH2V6,
+		EndpointPort:     port,
 		FingerprintID:    fpID,
 		FingerprintUse:   fpUse,
 		Opts:             opts,

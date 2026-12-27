@@ -62,6 +62,30 @@ func shadowrocketDNS(opts Options) string {
 	return strings.Join(splitDNSList(opts.DNS), ",")
 }
 
+// srEncode matches Shadowrocket real-device query value encoding:
+// '+' -> '%2B', '=' -> '%3D', spaces -> '%20', while '/', ',', ':' stay unescaped.
+func srEncode(s string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isSafe := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' ||
+			c == '/' || c == ',' || c == ':'
+		if isSafe {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0x0F])
+		}
+	}
+	return b.String()
+}
+
 // uriEncode percent-encodes per RFC 3986 (spaces as %20, not +).
 // If keepComma is true, literal ',' is left unescaped for Shadowrocket list params.
 func uriEncode(s string, keepComma bool) string {
@@ -109,9 +133,15 @@ func DefaultFormat(proto Protocol) FormatMode {
 }
 
 // FormatConfig renders cfg according to mode. Always uses '\n' line endings.
+// If mode does not match cfg.Protocol, it falls back to that protocol's default format.
 func FormatConfig(cfg *GeneratedConfig, mode FormatMode) string {
 	if cfg == nil {
 		return ""
+	}
+	if cfg.Protocol == ProtocolWireGuard && (mode == FormatMasqueShadowrocket || mode == FormatMasqueMihomo || mode == FormatMasqueUsque) {
+		mode = FormatWGConf
+	} else if cfg.Protocol == ProtocolMasque && (mode == FormatWGConf || mode == FormatWGShadowrocket) {
+		mode = FormatMasqueShadowrocket
 	}
 	switch mode {
 	case FormatWGConf:
@@ -170,10 +200,10 @@ func formatWGShadowrocket(cfg *GeneratedConfig) string {
 		ipList += "," + cfg.IPv6
 	}
 	params := []string{
-		"publicKey=" + uriEncode(cfg.PeerPublicKey, false),
-		"privateKey=" + uriEncode(cfg.PrivateKey, false),
-		"ip=" + uriEncode(ipList, true),
-		"dns=" + uriEncode(shadowrocketDNS(opts), true),
+		"publicKey=" + srEncode(cfg.PeerPublicKey),
+		"privateKey=" + srEncode(cfg.PrivateKey),
+		"ip=" + srEncode(ipList),
+		"dns=" + srEncode(shadowrocketDNS(opts)),
 		fmt.Sprintf("mtu=%d", opts.MTU),
 	}
 	if opts.Keepalive > 0 {
@@ -186,49 +216,70 @@ func formatWGShadowrocket(cfg *GeneratedConfig) string {
 	return fmt.Sprintf("wg://%s?%s#%s", endpoint, strings.Join(params, "&"), uriEncode(cfg.Name, false))
 }
 
+func masqueEndpointHost(cfg *GeneratedConfig) string {
+	opts := effectiveOptions(cfg)
+	if opts.MasqueEndpoint != "" {
+		return opts.MasqueEndpoint
+	}
+	if opts.MasqueNetwork == MasqueNetworkH2 {
+		if cfg.EndpointH2V4 != "" {
+			return cfg.EndpointH2V4
+		}
+		return DefaultMasqueH2V4
+	}
+	if cfg.EndpointV4 != "" {
+		return cfg.EndpointV4
+	}
+	return defaultMasqueV4
+}
+
+func masqueEndpointPort(cfg *GeneratedConfig) int {
+	opts := effectiveOptions(cfg)
+	if cfg != nil && cfg.Opts.MasquePort >= 1 && cfg.Opts.MasquePort <= 65535 {
+		return opts.MasquePort
+	}
+	if cfg != nil && cfg.EndpointPort >= 1 && cfg.EndpointPort <= 65535 {
+		return cfg.EndpointPort
+	}
+	return DefaultMasquePort
+}
+
 func formatMasqueShadowrocket(cfg *GeneratedConfig) string {
 	opts := effectiveOptions(cfg)
-	host := cfg.EndpointV4
-	if host == "" {
-		host = defaultMasqueV4
-	}
+	host := masqueEndpointHost(cfg)
 	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
 		host = "[" + host + "]"
 	}
-	port := cfg.EndpointPort
-	if port == 0 {
-		port = defaultMasquePort
-	}
+	port := masqueEndpointPort(cfg)
 	pub := cfg.PeerPublicKeyRaw
 	if pub == "" {
 		pub = StripPEMHeaders(cfg.PeerPublicKey)
 	}
 	params := []string{
-		"publicKey=" + uriEncode(pub, false),
-		"privateKey=" + uriEncode(cfg.PrivateKey, false),
-		"ip=" + uriEncode(cfg.IPv4, true),
-		"dns=" + uriEncode(shadowrocketDNS(opts), true),
+		"publicKey=" + srEncode(pub),
+		"privateKey=" + srEncode(cfg.PrivateKey),
+		"ip=" + srEncode(cfg.IPv4),
+		"dns=" + srEncode(shadowrocketDNS(opts)),
 	}
 	if opts.MTU != DefaultMTU {
 		params = append(params, fmt.Sprintf("mtu=%d", opts.MTU))
 	}
-	params = append(params, "udp=1", "flag=CDN")
+	params = append(params, "udp=1")
+	if opts.MasqueNetwork == MasqueNetworkH2 {
+		// Shadowrocket uses h2=1 (not network=h2) to switch MASQUE transport to HTTP/2 over TCP.
+		params = append(params, "h2=1")
+	}
+	params = append(params, "flag=CDN")
 	return fmt.Sprintf("masque://%s:%d?%s#%s", host, port, strings.Join(params, "&"), uriEncode(cfg.Name, false))
 }
 
 func formatMasqueMihomo(cfg *GeneratedConfig) string {
 	opts := effectiveOptions(cfg)
-	server := cfg.EndpointV4
-	if server == "" {
-		server = defaultMasqueV4
-	}
+	server := masqueEndpointHost(cfg)
 	if strings.Contains(server, ":") {
 		server = `"` + strings.Trim(server, "[]") + `"`
 	}
-	port := cfg.EndpointPort
-	if port == 0 {
-		port = defaultMasquePort
-	}
+	port := masqueEndpointPort(cfg)
 	pub := cfg.PeerPublicKeyRaw
 	if pub == "" {
 		pub = StripPEMHeaders(cfg.PeerPublicKey)
@@ -240,6 +291,9 @@ func formatMasqueMihomo(cfg *GeneratedConfig) string {
 	b.WriteString("    type: masque\n")
 	fmt.Fprintf(&b, "    server: %s\n", server)
 	fmt.Fprintf(&b, "    port: %d\n", port)
+	if opts.MasqueNetwork == MasqueNetworkH2 {
+		b.WriteString("    network: h2\n")
+	}
 	fmt.Fprintf(&b, "    private-key: %s\n", cfg.PrivateKey)
 	fmt.Fprintf(&b, "    public-key: %s\n", pub)
 	fmt.Fprintf(&b, "    ip: %s\n", cfg.IPv4)
@@ -259,6 +313,10 @@ type usqueJSON struct {
 	PrivateKey     string `json:"private_key"`
 	EndpointV4     string `json:"endpoint_v4"`
 	EndpointV6     string `json:"endpoint_v6"`
+	EndpointH2V4   string `json:"endpoint_h2_v4,omitempty"`
+	EndpointH2V6   string `json:"endpoint_h2_v6,omitempty"`
+	EndpointPort   int    `json:"endpoint_port,omitempty"`
+	Network        string `json:"network,omitempty"`
 	EndpointPubKey string `json:"endpoint_pub_key"`
 	License        string `json:"license,omitempty"`
 	ID             string `json:"id"`
@@ -268,6 +326,7 @@ type usqueJSON struct {
 }
 
 func formatMasqueUsque(cfg *GeneratedConfig) string {
+	opts := effectiveOptions(cfg)
 	epV4 := cfg.EndpointV4
 	if epV4 == "" {
 		epV4 = defaultMasqueV4
@@ -276,12 +335,43 @@ func formatMasqueUsque(cfg *GeneratedConfig) string {
 	if epV6 == "" {
 		epV6 = defaultMasqueV6
 	}
+	epH2V4 := cfg.EndpointH2V4
+	epH2V6 := cfg.EndpointH2V6
+	if opts.MasqueEndpoint != "" {
+		if strings.Contains(opts.MasqueEndpoint, ":") {
+			epV6 = opts.MasqueEndpoint
+			if opts.MasqueNetwork == MasqueNetworkH2 {
+				epH2V6 = opts.MasqueEndpoint
+			}
+		} else {
+			epV4 = opts.MasqueEndpoint
+			if opts.MasqueNetwork == MasqueNetworkH2 {
+				epH2V4 = opts.MasqueEndpoint
+			}
+		}
+	}
+	var network string
+	if opts.MasqueNetwork == MasqueNetworkH2 {
+		network = MasqueNetworkH2
+		if epH2V4 == "" {
+			epH2V4 = DefaultMasqueH2V4
+		}
+	}
+	port := masqueEndpointPort(cfg)
+	var outPort int
+	if port != DefaultMasquePort {
+		outPort = port
+	}
 	doc := usqueJSON{
 		Name:           cfg.Name,
 		Expires:        cfg.Expires,
 		PrivateKey:     cfg.PrivateKey,
 		EndpointV4:     epV4,
 		EndpointV6:     epV6,
+		EndpointH2V4:   epH2V4,
+		EndpointH2V6:   epH2V6,
+		EndpointPort:   outPort,
+		Network:        network,
 		EndpointPubKey: cfg.PeerPublicKey,
 		License:        cfg.License,
 		ID:             cfg.DeviceID,

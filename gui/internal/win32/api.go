@@ -109,12 +109,15 @@ const (
 	EM_SETSEL      = 0x00B1
 
 	// ComboBox styles & messages.
+	CBS_DROPDOWN     = 0x0002
 	CBS_DROPDOWNLIST = 0x0003
+	CBS_AUTOHSCROLL  = 0x0040
 	CB_ADDSTRING     = 0x0143
 	CB_RESETCONTENT  = 0x014B
 	CB_GETCURSEL     = 0x0147
 	CB_SETCURSEL     = 0x014E
 	CBN_SELCHANGE    = 1
+	CBN_EDITCHANGE   = 5
 
 	// Window messages.
 	WM_CREATE         = 0x0001
